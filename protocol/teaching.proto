@@ -1,0 +1,65 @@
+syntax = "proto3";
+package koala.teaching;
+
+message ScreenInfo {
+  string name = 1;
+  int32 x = 2;
+  int32 y = 3;
+  int32 width = 4;
+  int32 height = 5;
+}
+
+message FrameHeader {
+  string course_id = 1;
+  string source = 2;
+  string stream_id = 3;
+  uint64 epoch = 4;
+  uint64 sequence = 5;
+  bool full = 6;
+  repeated ScreenInfo screens = 7;
+  repeated string active_features = 8;
+}
+
+message CursorHeader {
+  string course_id = 1;
+  string source = 2;
+  string stream_id = 3;
+  bool visible = 4;
+  int32 x = 5;
+  int32 y = 6;
+  int32 hot_x = 7;
+  int32 hot_y = 8;
+  double scale = 9;
+}
+
+message InputEvent {
+  string course_id = 1;
+  string target = 2;
+  string source = 3;
+  string stream_id = 4;
+  uint32 kind = 5;
+  int32 x = 6;
+  int32 y = 7;
+  int32 button = 8;
+  bool pressed = 9;
+  int32 dx = 10;
+  int32 dy = 11;
+  int32 key = 12;
+  int32 modifiers = 13;
+  uint32 native_virtual = 14;
+  uint32 native_scan = 15;
+  string text = 16;
+}
+
+// 画面、光标和键鼠高频包通过 payload 强类型传输，不再走 metadata JSON。
+message Packet {
+  uint32 version = 1;
+  string kind = 2;
+  string metadata = 3;
+  bytes data = 4;
+  oneof payload {
+    FrameHeader frame = 5;
+    CursorHeader cursor = 6;
+    InputEvent input = 7;
+  }
+}

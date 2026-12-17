@@ -1,0 +1,28 @@
+[package]
+name = "classbridge"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+classbridge-relay-protocol = { path = "../protocol" }
+anyhow.workspace = true
+base64.workspace = true
+prost.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+rustls-pemfile.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "io-util", "process", "sync", "time", "macros"] }
+tokio-rustls.workspace = true
+url.workspace = true
+webpki-roots.workspace = true
+
+[[bin]]
+name = "classbridge-probe"
+path = "src/bin/probe.rs"

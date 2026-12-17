@@ -1,0 +1,44 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update -qq \
+    && apt-get install -y -qq --no-install-recommends \
+        binutils-mingw-w64-x86-64 build-essential ca-certificates cmake curl \
+        g++-mingw-w64-x86-64-posix git libqca-qt6-dev mingw-w64-tools \
+        ninja-build nsis p7zip-full python3 python3-venv qt6-base-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --fail --location --retry 3 https://sh.rustup.rs \
+        | sh -s -- -y --profile minimal --default-toolchain 1.99.0
+ENV PATH="/root/.cargo/bin:/opt/aqt-venv/bin:${PATH}"
+RUN rustup target add x86_64-pc-windows-gnu
+
+RUN curl --fail --location --retry 3 \
+        --output /tmp/libwebp.tar.gz \
+        https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz \
+    && echo 'e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564  /tmp/libwebp.tar.gz' | sha256sum -c - \
+    && tar -xf /tmp/libwebp.tar.gz -C /tmp \
+    && cmake -S /tmp/libwebp-1.6.0 -B /tmp/webp-build -G Ninja \
+        -DCMAKE_SYSTEM_NAME=Windows -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
+        -DCMAKE_C_COMPILER=x86_64-w64-mingw32-gcc-posix \
+        -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY \
+        -DCMAKE_FIND_ROOT_PATH_MODE_PACKAGE=ONLY \
+        -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/opt/webp-mingw \
+        -DBUILD_SHARED_LIBS=OFF -DWEBP_LINK_STATIC=ON \
+        -DWEBP_BUILD_ANIM_UTILS=OFF -DWEBP_BUILD_CWEBP=OFF -DWEBP_BUILD_DWEBP=OFF \
+        -DWEBP_BUILD_GIF2WEBP=OFF -DWEBP_BUILD_IMG2WEBP=OFF -DWEBP_BUILD_VWEBP=OFF \
+        -DWEBP_BUILD_WEBPINFO=OFF -DWEBP_BUILD_LIBWEBPMUX=OFF \
+        -DWEBP_BUILD_WEBPMUX=OFF -DWEBP_BUILD_EXTRAS=OFF \
+    && cmake --build /tmp/webp-build --parallel 2 \
+    && cmake --install /tmp/webp-build \
+    && rm -rf /tmp/libwebp.tar.gz /tmp/libwebp-1.6.0 /tmp/webp-build
+
+RUN python3 -m venv /opt/aqt-venv \
+    && /opt/aqt-venv/bin/pip install --no-cache-dir aqtinstall==3.3.0
+RUN aqt install-qt windows desktop 6.4.2 win64_mingw -O /opt/qt-download
+
+RUN curl --fail --location --retry 3 \
+        --output /opt/veyon-4.11.4.0-win64-setup.exe \
+        https://github.com/veyon/veyon/releases/download/v4.11.4/veyon-4.11.4.0-win64-setup.exe \
+    && echo 'bb428d1779a4e54055c8439c069e824904377ddc2e76b5e273cabd9d867f43ed  /opt/veyon-4.11.4.0-win64-setup.exe' \
+        | sha256sum -c -

@@ -1,0 +1,21 @@
+考拉熊电子教室（KoalaTeaching / ClassBridge）客户端与第三方开源组件说明
+====================================================================
+
+1. GNU General Public License v2.0 (GPLv2)
+------------------------------------------
+考拉熊电子教室客户端（KoalaTeaching-Teacher / KoalaTeaching-Student）基于
+Veyon (https://github.com/veyon/veyon, v4.11.4) 构建与扩展，客户端相关衍生代码
+依照 GNU General Public License v2.0 (GPLv2) 授权发布，完整许可证正文见同目录
+下的 LICENSE-GPLv2.txt。
+
+对应的客户端公开源代码仓库：
+https://github.com/wyjh233/klxoi-classbridge-client
+
+2. 主要第三方开源组件
+---------------------
+- Veyon Core & Plugins (GPLv2): https://github.com/veyon/veyon
+- Qt 6 (LGPLv3 / GPLv3): https://www.qt.io/
+- QCA - Qt Cryptographic Architecture (LGPLv2.1): https://invent.kde.org/libraries/qca
+- libwebp (BSD-3-Clause): https://chromium.googlesource.com/webm/libwebp
+- OpenSSL / Rustls / WebPKI Roots / Ring / Tokio / Serde / Reqwest / Prost 等
+  各组件均依据其各自的开源许可证授权（Apache-2.0 / MIT / BSD / ISC 等）。

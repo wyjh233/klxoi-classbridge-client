@@ -1,0 +1,16 @@
+/target/
+/server/target/
+/server/.ci/
+/client/target/
+/protocol/target/
+/build/
+/dist/
+/.cargo/
+/private/
+/runtime/
+/deployment.json
+/classroom.json
+__pycache__/
+/aqtinstall.log
+/server/secrets/*.key
+/server/secrets/*.crt
