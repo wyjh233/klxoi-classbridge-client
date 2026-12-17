@@ -100,6 +100,13 @@ impl Client {
         let issuer = deployment.oidc_issuer().unwrap_or("").to_owned();
         let has_saved = !issuer.is_empty() && oidc::has_saved_session(&options.role);
         let legacy_login_enabled = deployment.legacy_login_enabled;
+        let saved_legacy = if legacy_login_enabled {
+            oidc::load_legacy_credentials(&options.role)
+        } else {
+            None
+        };
+        let has_saved_legacy_credentials = saved_legacy.is_some();
+        let saved_legacy_login = saved_legacy.map(|c| c.login).unwrap_or_default();
         let app_version = deployment.app_version().to_owned();
         let update_url = deployment.update_url().unwrap_or("").to_owned();
         let state = Arc::new(Mutex::new(Snapshot {
@@ -126,6 +133,8 @@ impl Client {
             sso_pending: false,
             sso_auth_url: String::new(),
             has_saved_session: has_saved,
+            has_saved_legacy_credentials,
+            saved_legacy_login,
             oidc_issuer: issuer,
             legacy_login_enabled,
             app_version: app_version.clone(),

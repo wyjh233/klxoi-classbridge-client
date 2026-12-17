@@ -139,6 +139,7 @@ RoomDialog::RoomDialog(RustClient& client, bool teacher, QWidget* parent)
         if (status == QStringLiteral("ready")) {
             installDownloadedUpdate(update.value("installer_path").toString(), state.value("phase").toString());
         } else if (status == QStringLiteral("available")) {
+            m_manualUpdateCheck = true;
             m_dismissedVersion.clear();
             m_updateBannerDismissed = false;
             submit({{"action", "download_update"}});
@@ -236,8 +237,22 @@ RoomDialog::RoomDialog(RustClient& client, bool teacher, QWidget* parent)
     form->addRow(QStringLiteral("OJ 账号"), m_login);
     form->addRow(QStringLiteral("密码"), m_password);
     legacyLayout->addWidget(m_loginForm);
+    m_rememberLegacy = new QCheckBox(QStringLiteral("记住账号和密码"), m_legacyPage);
+    m_rememberLegacy->setObjectName("remember-legacy");
+    m_rememberLegacy->setChecked(!teacher);
+    legacyLayout->addWidget(m_rememberLegacy);
     connect(m_login, &QLineEdit::textChanged, this, [this] { m_localError.clear(); });
     connect(m_password, &QLineEdit::textChanged, this, [this] { m_localError.clear(); });
+    connect(m_login, &QLineEdit::textEdited, this, [this](const QString& text) {
+        if (m_usingSavedLegacyPassword && text.trimmed() != m_prefilledLegacyLogin) {
+            m_usingSavedLegacyPassword = false;
+            m_password->setPlaceholderText(QString());
+        }
+    });
+    connect(m_password, &QLineEdit::textEdited, this, [this] {
+        m_usingSavedLegacyPassword = false;
+        m_password->setPlaceholderText(QString());
+    });
     if (m_consent) connect(m_consent, &QCheckBox::toggled, this, [this] { m_localError.clear(); });
 
     m_legacyLoginBtn = new QPushButton(QStringLiteral("登录并进入当前课堂"), m_legacyPage);
@@ -245,13 +260,16 @@ RoomDialog::RoomDialog(RustClient& client, bool teacher, QWidget* parent)
     legacyLayout->addWidget(m_legacyLoginBtn);
     legacyLayout->addStretch(1);
     connect(m_legacyLoginBtn, &QPushButton::clicked, this, [this] {
-        if (m_login->text().trimmed().isEmpty()) {
+        const QString loginText = m_login->text().trimmed();
+        if (loginText.isEmpty()) {
             m_localError = QStringLiteral("请输入 OJ 账号");
             m_status->setText(m_localError);
             m_login->setFocus();
             return;
         }
-        if (m_password->text().isEmpty()) {
+        const bool useSaved =
+            m_usingSavedLegacyPassword && m_password->text().isEmpty() && loginText == m_prefilledLegacyLogin;
+        if (!useSaved && m_password->text().isEmpty()) {
             m_localError = QStringLiteral("请输入密码");
             m_status->setText(m_localError);
             m_password->setFocus();
@@ -264,7 +282,19 @@ RoomDialog::RoomDialog(RustClient& client, bool teacher, QWidget* parent)
             return;
         }
         m_autoTriggered = false;
-        submit({{"action", "login"}, {"login", m_login->text().trimmed()}, {"password", m_password->text()}});
+        const bool remember = m_rememberLegacy->isChecked();
+        if (useSaved) {
+            submit({{"action", "login"}, {"login", loginText}, {"use_saved_password", true}, {"remember", remember}});
+        } else {
+            submit({{"action", "login"}, {"login", loginText}, {"password", m_password->text()}, {"remember", remember}});
+        }
+    });
+    connect(m_login, &QLineEdit::returnPressed, this, [this] {
+        if (m_usingSavedLegacyPassword || !m_password->text().isEmpty()) {
+            m_legacyLoginBtn->click();
+        } else {
+            m_password->setFocus();
+        }
     });
     connect(m_password, &QLineEdit::returnPressed, m_legacyLoginBtn, &QPushButton::click);
 
@@ -386,6 +416,11 @@ void RoomDialog::triggerCheckUpdate() {
     m_updateBannerDismissed = false;
     m_dismissedVersion.clear();
     submit({{"action", "check_update"}});
+}
+
+void RoomDialog::startAutoRestoreSso() {
+    m_autoTriggered = true;
+    submit({{"action", "restore_sso"}});
 }
 
 void RoomDialog::installDownloadedUpdate(const QString& installerPath, const QString& phase) {
@@ -587,8 +622,48 @@ void RoomDialog::refresh() {
     }
     m_updateBanner->setVisible(showBanner);
 
+    const bool hasSavedLegacy = state.value("has_saved_legacy_credentials").toBool();
+    const QString savedLegacyLogin = state.value("saved_legacy_login").toString();
+    const auto applySavedLegacyPrefill = [this, &savedLegacyLogin] {
+        m_login->setText(savedLegacyLogin);
+        m_password->clear();
+        m_password->setPlaceholderText(QStringLiteral("已保存密码（直接点击登录，或输入新密码）"));
+        m_usingSavedLegacyPassword = true;
+        m_prefilledLegacyLogin = savedLegacyLogin;
+        m_rememberLegacy->setChecked(true);
+    };
+    if (!m_legacyCredInitialized) {
+        m_legacyCredInitialized = true;
+        m_lastHasSavedLegacy = hasSavedLegacy;
+        if (hasSavedLegacy && !savedLegacyLogin.isEmpty()) {
+            applySavedLegacyPrefill();
+        } else {
+            m_rememberLegacy->setChecked(!m_teacher);
+        }
+    }
+
     if (authenticated) m_localError.clear();
-    if (authenticated && !m_wasAuthenticated) m_password->clear();
+    if (authenticated && !m_wasAuthenticated) {
+        m_password->clear();
+        if (hasSavedLegacy && !savedLegacyLogin.isEmpty()) {
+            applySavedLegacyPrefill();
+        } else {
+            m_password->setPlaceholderText(QString());
+            m_usingSavedLegacyPassword = false;
+            m_prefilledLegacyLogin.clear();
+        }
+    }
+    const bool loggedOutNow = !authenticated && m_wasAuthenticated;
+    if (m_lastHasSavedLegacy && !hasSavedLegacy) {
+        m_usingSavedLegacyPassword = false;
+        m_prefilledLegacyLogin.clear();
+        m_password->clear();
+        m_password->setPlaceholderText(QString());
+    }
+    if (loggedOutNow && !hasSavedLegacy) {
+        m_rememberLegacy->setChecked(!m_teacher);
+    }
+    m_lastHasSavedLegacy = hasSavedLegacy;
     m_wasAuthenticated = authenticated;
 
     if (m_autoTriggered && !busy && !authenticated && !errMsg.isEmpty() && !isVisible()) {
@@ -637,6 +712,8 @@ void RoomDialog::refresh() {
 
     m_loginForm->setVisible(!authenticated && legacyEnabled);
     m_loginForm->setEnabled(m_client.valid() && !busy);
+    m_rememberLegacy->setVisible(!authenticated && legacyEnabled);
+    m_rememberLegacy->setEnabled(m_client.valid() && !busy);
     m_legacyLoginBtn->setVisible(!authenticated && legacyEnabled);
     m_legacyLoginBtn->setEnabled(m_client.valid() && !busy);
 

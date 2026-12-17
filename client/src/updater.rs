@@ -239,25 +239,39 @@ pub fn updates_dir() -> PathBuf {
     std::env::temp_dir().join("KoalaTeaching-updates")
 }
 
-pub fn cleanup_stale_files_in(dir: &Path) {
+fn parse_cached_installer_version(name: &str) -> Option<&str> {
+    let rest = name
+        .strip_prefix("koala-teaching-teacher-")
+        .or_else(|| name.strip_prefix("koala-teaching-student-"))?;
+    rest.strip_suffix("-setup.exe")
+}
+
+pub fn cleanup_stale_files_in(dir: &Path, current_version: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.is_file()
-            && path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e, "part" | "tmp"))
-        {
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_temp = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| matches!(e, "part" | "tmp"));
+        let is_obsolete_installer = parse_cached_installer_version(name)
+            .is_some_and(|ver| matches!(is_newer_version(current_version, ver), Ok(false)));
+        if is_temp || is_obsolete_installer {
             let _ = std::fs::remove_file(path);
         }
     }
 }
 
-pub fn cleanup_stale_files() {
-    cleanup_stale_files_in(&updates_dir());
+pub fn cleanup_stale_files(current_version: &str) {
+    cleanup_stale_files_in(&updates_dir(), current_version);
 }
 
 fn format_sha256_hex(digest: &[u8]) -> String {
@@ -755,5 +769,24 @@ mod tests {
         );
         assert!(!dir.path().join("truncated.exe.part").exists());
         srv3.abort();
+    }
+
+    #[test]
+    fn cleanup_stale_files_removes_parts_and_obsolete_installers() {
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("koala-teaching-teacher-1.0.2-setup.exe.part");
+        let tmp = dir.path().join("old.tmp");
+        let old_exe = dir.path().join("koala-teaching-teacher-1.0.0-setup.exe");
+        let cur_exe = dir.path().join("koala-teaching-student-1.0.1-setup.exe");
+        let next_exe = dir.path().join("koala-teaching-teacher-1.0.2-setup.exe");
+        for p in [&part, &tmp, &old_exe, &cur_exe, &next_exe] {
+            std::fs::write(p, b"data").unwrap();
+        }
+        cleanup_stale_files_in(dir.path(), "1.0.1");
+        assert!(!part.exists());
+        assert!(!tmp.exists());
+        assert!(!old_exe.exists());
+        assert!(!cur_exe.exists());
+        assert!(next_exe.exists());
     }
 }

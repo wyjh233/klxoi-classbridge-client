@@ -99,23 +99,44 @@ void sendKey(quint32 code, bool down) { if (display()) { XTestFakeKeyEvent(displ
 InputInjector::~InputInjector() { releaseAll(); }
 
 void InputInjector::key(int key, quint32 nativeVirtual, const QString& text, bool down, int modifiers) {
+    const int trackKey =
+#ifdef Q_OS_WIN
+        (nativeVirtual > 0 && nativeVirtual < 256) ? (0x20000000 | int(nativeVirtual)) : key;
+#else
+        key;
+#endif
     if (!down) {
-        const auto codes = m_keys.take(key);
+        auto codes = m_keys.take(trackKey);
+        if (codes.isEmpty() && trackKey != key) {
+            codes = m_keys.take(key);
+        }
         for (auto code : codes) sendKey(code, false);
         return;
     }
+#ifdef Q_OS_WIN
+    // 空格键需走 VK_SPACE 以兼容对话框确认与游戏等快捷键；其余可打印字符成对发送避免 Shift 松开时机错位导致卡键。
+    if (!text.isEmpty() && key != Qt::Key_Space
+        && !(modifiers & (int(Qt::ControlModifier) | int(Qt::AltModifier) | int(Qt::MetaModifier)))) {
+        QList<quint32> typed;
+        for (QChar ch : text) {
+            if (ch.unicode() >= 0x20) typed.append(0x10000u | ch.unicode());
+        }
+        if (!typed.isEmpty()) {
+            for (auto code : typed) {
+                sendKey(code, true);
+                sendKey(code, false);
+            }
+            return;
+        }
+    }
+#endif
     QList<quint32> codes;
 #ifdef Q_OS_WIN
-    if (!text.isEmpty() && !(modifiers & (int(Qt::ControlModifier) | int(Qt::AltModifier) | int(Qt::MetaModifier)))) {
-        for (QChar ch : text) if (ch.unicode() >= 0x20) codes.append(0x10000u | ch.unicode());
+    quint32 code = virtualKey(key);
+    if (!code && nativeVirtual > 0 && nativeVirtual < 256) {
+        code = nativeVirtual;
     }
-    if (codes.isEmpty()) {
-        quint32 code = virtualKey(key);
-        if (!code && nativeVirtual > 0 && nativeVirtual < 256) {
-            code = nativeVirtual;
-        }
-        if (code) codes.append(code);
-    }
+    if (code) codes.append(code);
 #else
     Q_UNUSED(nativeVirtual) Q_UNUSED(text) Q_UNUSED(modifiers)
     if (display()) {
@@ -126,8 +147,12 @@ void InputInjector::key(int key, quint32 nativeVirtual, const QString& text, boo
         }
     }
 #endif
+    const auto prev = m_keys.take(trackKey);
+    for (auto oldCode : prev) {
+        if (!codes.contains(oldCode)) sendKey(oldCode, false);
+    }
     for (auto code : codes) sendKey(code, true);
-    m_keys[key] = codes;
+    m_keys[trackKey] = codes;
 }
 
 void InputInjector::move(QPoint point) {

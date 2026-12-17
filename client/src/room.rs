@@ -41,6 +41,8 @@ pub struct Snapshot {
     pub sso_pending: bool,
     pub sso_auth_url: String,
     pub has_saved_session: bool,
+    pub has_saved_legacy_credentials: bool,
+    pub saved_legacy_login: String,
     pub oidc_issuer: String,
     pub legacy_login_enabled: bool,
     pub app_version: String,
@@ -81,6 +83,8 @@ impl Snapshot {
             sso_pending: self.sso_pending,
             sso_auth_url: self.sso_auth_url.clone(),
             has_saved_session: self.has_saved_session,
+            has_saved_legacy_credentials: self.has_saved_legacy_credentials,
+            saved_legacy_login: self.saved_legacy_login.clone(),
             oidc_issuer: self.oidc_issuer.clone(),
             legacy_login_enabled: self.legacy_login_enabled,
             app_version: self.app_version.clone(),
@@ -444,7 +448,7 @@ pub async fn actor(
         }
     };
     let update_ctx: SharedUpdate = Arc::new(Mutex::new(UpdateRuntime::default()));
-    updater::cleanup_stale_files();
+    updater::cleanup_stale_files(deployment.app_version());
     if deployment.update_url().is_some() {
         trigger_check_update(true, &updater_http, &deployment, &state, &update_ctx);
     }
@@ -679,10 +683,33 @@ pub async fn actor(
                             disconnect_lanes(&mut connections).await;
                             generation += 1;
                             reset(&state, "authenticating");
-                            let login_id = command["login"].as_str().unwrap_or("");
-                            let password = command["password"].as_str().unwrap_or("");
+                            let login_id = command["login"].as_str().unwrap_or("").trim().to_owned();
+                            let remember = command["remember"].as_bool().unwrap_or(false);
+                            let use_saved = command["use_saved_password"].as_bool().unwrap_or(false);
+                            let effective_password = if use_saved {
+                                match oidc::load_legacy_credentials(&deployment.role) {
+                                    Some(saved)
+                                        if saved.login == login_id && !saved.password.is_empty() =>
+                                    {
+                                        saved.password
+                                    }
+                                    loaded => {
+                                        let mut s = lock_state(&state);
+                                        if loaded.is_none() {
+                                            s.has_saved_legacy_credentials = false;
+                                            s.saved_legacy_login.clear();
+                                        }
+                                        s.phase = "logged_out".into();
+                                        s.error = "已保存的密码不可用，请重新输入密码".into();
+                                        continue;
+                                    }
+                                }
+                            } else {
+                                command["password"].as_str().unwrap_or("").to_owned()
+                            };
                             let result = async {
-                                let (secret, control) = relay.login(login_id, password).await?;
+                                let (secret, control) =
+                                    relay.login(&login_id, &effective_password).await?;
                                 let ls = lanes(
                                     &relay,
                                     &secret,
@@ -697,7 +724,24 @@ pub async fn actor(
                             .await;
                             match result {
                                 Ok((secret, ls)) => {
-                                    lock_state(&state).file_queued = ls["file"].queued.clone();
+                                    let mut s = lock_state(&state);
+                                    s.file_queued = ls["file"].queued.clone();
+                                    if remember {
+                                        let cred = oidc::SavedLegacyCredentials {
+                                            login: login_id.clone(),
+                                            password: effective_password,
+                                        };
+                                        if oidc::save_legacy_credentials(&deployment.role, &cred)
+                                            .is_ok()
+                                        {
+                                            s.has_saved_legacy_credentials = true;
+                                            s.saved_legacy_login = login_id;
+                                        }
+                                    } else {
+                                        oidc::clear_legacy_credentials(&deployment.role);
+                                        s.has_saved_legacy_credentials = false;
+                                        s.saved_legacy_login.clear();
+                                    }
                                     token = Some(secret);
                                     connections = ls;
                                 }
@@ -916,7 +960,13 @@ pub async fn actor(
                                 });
                             }
                             oidc::clear_saved_session(&deployment.role);
-                            lock_state(&state).has_saved_session = false;
+                            oidc::clear_legacy_credentials(&deployment.role);
+                            {
+                                let mut s = lock_state(&state);
+                                s.has_saved_session = false;
+                                s.has_saved_legacy_credentials = false;
+                                s.saved_legacy_login.clear();
+                            }
                             reset(&state, "logged_out");
                             continue;
                         }

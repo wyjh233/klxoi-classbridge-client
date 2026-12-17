@@ -28,6 +28,12 @@ pub struct SavedSession {
     pub refresh_token: String,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedLegacyCredentials {
+    pub login: String,
+    pub password: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct TokenResponse {
     pub access_token: String,
@@ -315,7 +321,7 @@ async fn exchange_form(
     serde_json::from_slice(&bytes).context("KLXOI 令牌响应格式无效")
 }
 
-fn storage_path(role: &str) -> Result<PathBuf> {
+fn state_file_path(prefix: &str, role: &str) -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = std::env::var_os("LOCALAPPDATA")
@@ -323,7 +329,7 @@ fn storage_path(role: &str) -> Result<PathBuf> {
             .context("无法定位用户本地应用数据目录")?;
         let dir = PathBuf::from(base).join("KoalaTeaching");
         std::fs::create_dir_all(&dir)?;
-        return Ok(dir.join(format!("sso-{role}.bin")));
+        return Ok(dir.join(format!("{prefix}-{role}.bin")));
     }
     #[cfg(not(windows))]
     {
@@ -333,8 +339,16 @@ fn storage_path(role: &str) -> Result<PathBuf> {
             .context("无法定位用户状态目录")?;
         let dir = base.join("KoalaTeaching");
         std::fs::create_dir_all(&dir)?;
-        Ok(dir.join(format!("sso-{role}.json")))
+        Ok(dir.join(format!("{prefix}-{role}.json")))
     }
+}
+
+fn storage_path(role: &str) -> Result<PathBuf> {
+    state_file_path("sso", role)
+}
+
+fn legacy_credentials_path(role: &str) -> Result<PathBuf> {
+    state_file_path("legacy-cred", role)
 }
 
 pub fn has_saved_session(role: &str) -> bool {
@@ -351,11 +365,11 @@ pub fn clear_saved_session(role: &str) {
     }
 }
 
-pub fn save_session_at(path: &Path, session: &SavedSession) -> Result<()> {
+fn save_sealed_json_at<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let plain = serde_json::to_vec(session)?;
+    let plain = serde_json::to_vec(value)?;
     let encoded = seal_bytes(&plain)?;
     let tmp = path.with_extension("tmp");
     #[cfg(unix)]
@@ -379,20 +393,60 @@ pub fn save_session_at(path: &Path, session: &SavedSession) -> Result<()> {
     Ok(())
 }
 
+fn load_sealed_json_at<T: serde::de::DeserializeOwned>(path: &Path) -> Option<T> {
+    let raw = std::fs::read(path).ok()?;
+    let plain = unseal_bytes(&raw).ok()?;
+    serde_json::from_slice(&plain).ok()
+}
+
+pub fn save_session_at(path: &Path, session: &SavedSession) -> Result<()> {
+    save_sealed_json_at(path, session)
+}
+
 pub fn save_session(role: &str, session: &SavedSession) -> Result<()> {
     let path = storage_path(role)?;
     save_session_at(&path, session)
 }
 
 pub fn load_session_at(path: &Path) -> Option<SavedSession> {
-    let raw = std::fs::read(path).ok()?;
-    let plain = unseal_bytes(&raw).ok()?;
-    serde_json::from_slice(&plain).ok()
+    load_sealed_json_at(path)
 }
 
 pub fn load_session(role: &str) -> Option<SavedSession> {
     let path = storage_path(role).ok()?;
     load_session_at(&path)
+}
+
+pub fn clear_legacy_credentials_at(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+pub fn clear_legacy_credentials(role: &str) {
+    if let Ok(path) = legacy_credentials_path(role) {
+        clear_legacy_credentials_at(&path);
+    }
+}
+
+pub fn save_legacy_credentials_at(path: &Path, cred: &SavedLegacyCredentials) -> Result<()> {
+    if cred.login.trim().is_empty() || cred.password.is_empty() {
+        bail!("无法保存空的账号或密码");
+    }
+    save_sealed_json_at(path, cred)
+}
+
+pub fn save_legacy_credentials(role: &str, cred: &SavedLegacyCredentials) -> Result<()> {
+    let path = legacy_credentials_path(role)?;
+    save_legacy_credentials_at(&path, cred)
+}
+
+pub fn load_legacy_credentials_at(path: &Path) -> Option<SavedLegacyCredentials> {
+    load_sealed_json_at::<SavedLegacyCredentials>(path)
+        .filter(|c| !c.login.trim().is_empty() && !c.password.is_empty())
+}
+
+pub fn load_legacy_credentials(role: &str) -> Option<SavedLegacyCredentials> {
+    let path = legacy_credentials_path(role).ok()?;
+    load_legacy_credentials_at(&path)
 }
 
 #[cfg(windows)]
@@ -520,6 +574,35 @@ mod tests {
 
         clear_saved_session_at(&file);
         assert!(load_session_at(&file).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_legacy_credentials_roundtrip_and_clear() {
+        let dir = std::env::temp_dir().join(format!("cb-legacy-cred-{}", std::process::id()));
+        let file = dir.join("legacy-cred-student.json");
+        clear_legacy_credentials_at(&file);
+        assert!(load_legacy_credentials_at(&file).is_none());
+
+        // 空密码或空账号禁止写入与读取
+        let empty_pwd = SavedLegacyCredentials {
+            login: "stu1".into(),
+            password: String::new(),
+        };
+        assert!(save_legacy_credentials_at(&file, &empty_pwd).is_err());
+        save_sealed_json_at(&file, &empty_pwd).unwrap();
+        assert!(load_legacy_credentials_at(&file).is_none());
+
+        let cred = SavedLegacyCredentials {
+            login: "stu1".into(),
+            password: "secret-password-123".into(),
+        };
+        save_legacy_credentials_at(&file, &cred).unwrap();
+        let loaded = load_legacy_credentials_at(&file).unwrap();
+        assert_eq!(loaded, cred);
+
+        clear_legacy_credentials_at(&file);
+        assert!(load_legacy_credentials_at(&file).is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

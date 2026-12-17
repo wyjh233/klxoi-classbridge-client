@@ -114,7 +114,7 @@ ClassBridgePlugin::ClassBridgePlugin(QObject* parent) : QObject(parent) {
             if (!initialLaunchUrl.isEmpty()) {
                 m_dialog->handleLaunchUrl(initialLaunchUrl);
             } else if (!snap.value("oidc_issuer").toString().isEmpty() && snap.value("has_saved_session").toBool()) {
-                m_client->command({{"action", "restore_sso"}});
+                m_dialog->startAutoRestoreSso();
             } else {
                 m_dialog->show();
             }

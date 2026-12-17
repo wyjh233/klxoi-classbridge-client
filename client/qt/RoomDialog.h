@@ -19,6 +19,7 @@ class RoomDialog : public QDialog {
 public:
     RoomDialog(RustClient& client, bool teacher, QWidget* parent = nullptr);
     void handleLaunchUrl(const QString& rawUrl);
+    void startAutoRestoreSso();
 protected:
     void closeEvent(QCloseEvent* event) override;
     void reject() override;
@@ -48,6 +49,7 @@ private:
     QWidget* m_loginForm = nullptr;
     QLineEdit* m_login = nullptr;
     QLineEdit* m_password = nullptr;
+    QCheckBox* m_rememberLegacy = nullptr;
     QCheckBox* m_consent = nullptr;
     QPushButton* m_legacyLoginBtn = nullptr;
     QPushButton* m_start = nullptr;
@@ -72,10 +74,14 @@ private:
     QString m_lastUpdateStatus;
     QString m_dismissedVersion;
     QString m_notifiedVersion;
+    QString m_prefilledLegacyLogin;
     bool m_manualUpdateCheck = false;
     bool m_updateBannerDismissed = false;
     bool m_syncingAuthTabs = false;
     bool m_wasAuthenticated = false;
+    bool m_legacyCredInitialized = false;
+    bool m_lastHasSavedLegacy = false;
+    bool m_usingSavedLegacyPassword = false;
     bool m_autoTriggered = false;
     bool m_allowClose = false;
 };

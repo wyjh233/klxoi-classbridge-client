@@ -25,11 +25,18 @@ struct DesktopCapture::Impl {
         QString name;
         QImage image;
         DXGI_MODE_ROTATION rotation = DXGI_MODE_ROTATION_IDENTITY;
+        int initialTimeouts = 0;
         ~Output() { if (staging) staging->Release(); if (duplication) duplication->Release(); if (context) context->Release(); if (device) device->Release(); }
         bool update() {
             DXGI_OUTDUPL_FRAME_INFO info{}; IDXGIResource* resource = nullptr;
             const auto result = duplication->AcquireNextFrame(image.isNull() ? 100 : 0, &info, &resource);
-            if (result == DXGI_ERROR_WAIT_TIMEOUT) return true;
+            if (result == DXGI_ERROR_WAIT_TIMEOUT) {
+                if (image.isNull() && ++initialTimeouts >= 3) {
+                    qWarning() << "DXGI initial frame timed out repeatedly, falling back";
+                    return false;
+                }
+                return true;
+            }
             if (FAILED(result)) { qWarning().nospace() << "DXGI AcquireNextFrame failed: 0x" << Qt::hex << quint32(result); return false; }
             ID3D11Texture2D* texture = nullptr;
             const auto query = resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&texture)); resource->Release();
@@ -58,6 +65,7 @@ struct DesktopCapture::Impl {
             if (rotation == DXGI_MODE_ROTATION_ROTATE90) image = image.transformed(QTransform().rotate(90));
             else if (rotation == DXGI_MODE_ROTATION_ROTATE180) image = image.transformed(QTransform().rotate(180));
             else if (rotation == DXGI_MODE_ROTATION_ROTATE270) image = image.transformed(QTransform().rotate(270));
+            initialTimeouts = 0;
             return true;
         }
     };
@@ -107,27 +115,86 @@ struct DesktopCapture::Impl {
 #endif
 };
 namespace {
+#ifdef Q_OS_WIN
+struct MonitorMatch {
+    QString targetName;
+    QRect physical;
+    bool found = false;
+};
+
+static BOOL CALLBACK matchMonitorEnumProc(HMONITOR monitor, HDC, LPRECT, LPARAM data) {
+    auto* m = reinterpret_cast<MonitorMatch*>(data);
+    MONITORINFOEXW info{};
+    info.cbSize = sizeof(info);
+    if (GetMonitorInfoW(monitor, &info)) {
+        if (QString::fromWCharArray(info.szDevice) == m->targetName) {
+            m->physical = QRect(
+                info.rcMonitor.left,
+                info.rcMonitor.top,
+                info.rcMonitor.right - info.rcMonitor.left,
+                info.rcMonitor.bottom - info.rcMonitor.top);
+            m->found = true;
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+QRect physicalScreenRect(QScreen* screen) {
+    MonitorMatch match{screen->name(), {}, false};
+    EnumDisplayMonitors(nullptr, nullptr, matchMonitorEnumProc, reinterpret_cast<LPARAM>(&match));
+    if (match.found && match.physical.isValid()) {
+        return match.physical;
+    }
+    const auto g = screen->geometry();
+    const qreal dpr = screen->devicePixelRatio();
+    return QRect(qRound(g.x() * dpr), qRound(g.y() * dpr), qRound(g.width() * dpr), qRound(g.height() * dpr));
+}
+#endif
+
+QRect screenPhysicalRect(QScreen* screen) {
+#ifdef Q_OS_WIN
+    return physicalScreenRect(screen);
+#else
+    return screen->geometry();
+#endif
+}
+
 QImage captureViaQtScreens(int selected, QRect& bounds, QJsonArray& screensOut) {
     screensOut = QJsonArray{};
     const auto screens = QGuiApplication::screens();
     if (screens.isEmpty()) return {};
+    QList<QRect> rects;
+    rects.reserve(screens.size());
     for (auto* screen : screens) {
-        const auto rect = screen->geometry();
+        const auto rect = screenPhysicalRect(screen);
+        rects.append(rect);
         screensOut.append(QJsonObject{{"name", screen->name()}, {"x", rect.x()}, {"y", rect.y()}, {"width", rect.width()}, {"height", rect.height()}});
     }
     if (selected > 0 && selected <= screens.size()) {
-        bounds = screens[selected - 1]->geometry();
+        bounds = rects[selected - 1];
         auto image = screens[selected - 1]->grabWindow(0).toImage();
         image.setDevicePixelRatio(1);
-        return image.size() == bounds.size() ? image.convertToFormat(QImage::Format_RGB32) : image.scaled(bounds.size()).convertToFormat(QImage::Format_RGB32);
+        return image.size() == bounds.size()
+            ? image.convertToFormat(QImage::Format_RGB32)
+            : image.scaled(bounds.size(), Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32);
     }
     bounds = {};
-    for (auto* screen : screens) bounds = bounds.united(screen->geometry());
+    for (const auto& rect : rects) bounds = bounds.united(rect);
     if (!bounds.isValid() || bounds.width() > ScreenCodec::MaxDimension || bounds.height() > ScreenCodec::MaxDimension || qint64(bounds.width()) * bounds.height() > 64 * 1024 * 1024) return {};
     QImage result(bounds.size(), QImage::Format_RGB32);
     result.fill(Qt::black);
     QPainter painter(&result);
-    for (auto* screen : screens) painter.drawPixmap(screen->geometry().translated(-bounds.topLeft()), screen->grabWindow(0));
+    for (int i = 0; i < screens.size(); ++i) {
+        QPixmap pixmap = screens[i]->grabWindow(0);
+        pixmap.setDevicePixelRatio(1.0);
+        const QRect target = rects[i].translated(-bounds.topLeft());
+        if (pixmap.size() == target.size()) {
+            painter.drawPixmap(target.topLeft(), pixmap);
+        } else {
+            painter.drawPixmap(target, pixmap);
+        }
+    }
     return result;
 }
 }

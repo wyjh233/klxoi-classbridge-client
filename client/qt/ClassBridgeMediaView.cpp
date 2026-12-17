@@ -216,10 +216,15 @@ void ClassBridgeTransport::openRemoteAccess(const ComputerControlInterface::Poin
     toolbar->addAction(QStringLiteral("关闭"), window, &QWidget::close);
     QObject::connect(QApplication::clipboard(), &QClipboard::dataChanged, view, [source, view, readOnly] {
         if (!view->hasFocus() || readOnly->isChecked()) return;
-        const auto clipboard = QApplication::clipboard(); QByteArray image;
-        if (clipboard->mimeData()->hasImage()) { QBuffer output(&image); output.open(QIODevice::WriteOnly); clipboard->image().save(&output, "PNG"); }
-        if (image.size() > 16 * 1024 * 1024 || clipboard->text().size() > 1024 * 1024) return;
-        const QJsonObject command{{"action", "clipboard"}, {"target", source}, {"text", clipboard->text()}};
+        const auto clipboard = QApplication::clipboard();
+        const auto* mime = clipboard->mimeData();
+        const QImage img = (mime && mime->hasImage()) ? clipboard->image() : QImage{};
+        const QString text = clipboard->text();
+        if (ClassBridgeTransport::shouldSuppressClipboardEcho(text, img)) return;
+        QByteArray image;
+        if (!img.isNull()) { QBuffer output(&image); output.open(QIODevice::WriteOnly); img.save(&output, "PNG"); }
+        if (image.size() > 16 * 1024 * 1024 || text.size() > 1024 * 1024) return;
+        const QJsonObject command{{"action", "clipboard"}, {"target", source}, {"text", text}};
         if (image.isEmpty()) sendCommand(command); else sendBinary(command, image);
     });
     window->resize(1100, 720); window->show(); view->setFocus();
@@ -228,14 +233,16 @@ void ClassBridgeTransport::showDisplaySettings(QWidget* parent) {
     QDialog dialog(parent); dialog.setWindowTitle(QStringLiteral("考拉熊电子教室-老师端 · 画面设置")); dialog.setWindowIcon(brandIcon());
     auto* layout = new QVBoxLayout(&dialog); auto* form = new QFormLayout; layout->addLayout(form);
     QSettings settings(QSettings::UserScope, "KoalaTeaching", "KoalaTeachingSystem");
+    int monitorQuality = 0, remoteQuality = 0, monitorInterval = 1000;
+    loadDisplaySettings(monitorQuality, remoteQuality, monitorInterval);
     auto* monitor = new QComboBox(&dialog); auto* remote = new QComboBox(&dialog); auto* demo = new QComboBox(&dialog);
     const QStringList labels{QStringLiteral("最高（无损）"), QStringLiteral("高"), QStringLiteral("中"), QStringLiteral("低"), QStringLiteral("最低")};
     for (auto* combo : {monitor, remote, demo}) combo->addItems(labels);
-    monitor->setCurrentIndex(int(VeyonCore::config().computerMonitoringImageQuality()));
-    remote->setCurrentIndex(int(VeyonCore::config().remoteAccessImageQuality()));
-    demo->setCurrentIndex(settings.value("Demo/Quality", 0).toInt());
-    auto* interval = new QSpinBox(&dialog); interval->setRange(30, 5000); interval->setSuffix(QStringLiteral(" ms")); interval->setValue(settings.value("Demo/Interval", 125).toInt());
-    auto* bandwidth = new QSpinBox(&dialog); bandwidth->setRange(0, 1000000); bandwidth->setSuffix(QStringLiteral(" Kbps")); bandwidth->setSpecialValueText(QStringLiteral("不限")); bandwidth->setValue(settings.value("Demo/BandwidthKbps", 0).toInt());
+    monitor->setCurrentIndex(monitorQuality);
+    remote->setCurrentIndex(remoteQuality);
+    demo->setCurrentIndex(qBound(0, settings.value("Demo/Quality", 0).toInt(), 4));
+    auto* interval = new QSpinBox(&dialog); interval->setRange(40, 5000); interval->setSuffix(QStringLiteral(" ms")); interval->setValue(qBound(40, settings.value("Demo/Interval", 125).toInt(), 5000));
+    auto* bandwidth = new QSpinBox(&dialog); bandwidth->setRange(0, 1000000); bandwidth->setSuffix(QStringLiteral(" Kbps")); bandwidth->setSpecialValueText(QStringLiteral("不限")); bandwidth->setValue(qBound(0, settings.value("Demo/BandwidthKbps", 0).toInt(), 1000000));
     form->addRow(QStringLiteral("监控画质"), monitor); form->addRow(QStringLiteral("远控画质"), remote); form->addRow(QStringLiteral("广播画质"), demo);
     form->addRow(QStringLiteral("广播更新间隔"), interval); form->addRow(QStringLiteral("广播带宽上限"), bandwidth);
     auto* feedback = new QLabel(QStringLiteral("静止画面不重复发送。保存后立即应用到已开启的公网画面。"), &dialog); feedback->setWordWrap(true); layout->addWidget(feedback);
@@ -251,24 +258,29 @@ void ClassBridgeTransport::showDisplaySettings(QWidget* parent) {
         );
         if (!VeyonCore::platform().coreFunctions().runProgramAsAdmin(path, {})) feedback->setText(QStringLiteral("无法打开管理员设置，请从开始菜单以管理员权限打开“考拉熊电子教室-老师端设置”。"));
     });
-    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, [&] {
-        QSettings native(
-#ifdef Q_OS_WIN
-            QSettings::Registry64Format,
-#else
-            QSettings::NativeFormat,
-#endif
-            QSettings::SystemScope, "Veyon Solutions", "Veyon");
-        native.setFallbacksEnabled(false); native.sync();
-        if (native.value("Master/ComputerMonitoringImageQuality", 0).toInt() != monitor->currentIndex()) native.setValue("Master/ComputerMonitoringImageQuality", monitor->currentIndex());
-        if (native.value("Master/RemoteAccessImageQuality", 0).toInt() != remote->currentIndex()) native.setValue("Master/RemoteAccessImageQuality", remote->currentIndex());
-        native.sync();
-        if (native.status() != QSettings::NoError) { feedback->setText(QStringLiteral("无法写入监控／远控画质。请以管理员权限打开“考拉熊电子教室-老师端设置”后保存；当前连接和设置保持不变。")); return; }
-        dialog.accept();
-    });
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
     QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
     if (dialog.exec() != QDialog::Accepted) return;
-    settings.setValue("Demo/Quality", demo->currentIndex()); settings.setValue("Demo/Interval", interval->value()); settings.setValue("Demo/BandwidthKbps", bandwidth->value()); settings.sync();
+    settings.setValue("Display/MonitorQuality", monitor->currentIndex());
+    settings.setValue("Display/RemoteQuality", remote->currentIndex());
+    settings.setValue("Demo/Quality", demo->currentIndex());
+    settings.setValue("Demo/Interval", interval->value());
+    settings.setValue("Demo/BandwidthKbps", bandwidth->value());
+    settings.sync();
+    // 若当前具备系统注册表写权限，则顺带同步到底层 Veyon 配置；普通用户权限下跳过不报错。
+    QSettings native(
+#ifdef Q_OS_WIN
+        QSettings::Registry64Format,
+#else
+        QSettings::NativeFormat,
+#endif
+        QSettings::SystemScope, "Veyon Solutions", "Veyon");
+    native.setFallbacksEnabled(false);
+    if (native.isWritable()) {
+        native.setValue("Master/ComputerMonitoringImageQuality", monitor->currentIndex());
+        native.setValue("Master/RemoteAccessImageQuality", remote->currentIndex());
+        native.sync();
+    }
     VeyonCore::config().setComputerMonitoringImageQuality(VncConnectionConfiguration::Quality(monitor->currentIndex()));
     VeyonCore::config().setRemoteAccessImageQuality(VncConnectionConfiguration::Quality(remote->currentIndex()));
     refreshMonitoring();

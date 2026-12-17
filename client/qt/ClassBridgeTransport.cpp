@@ -5,6 +5,7 @@
 #include "NetworkObjectDirectoryManager.h"
 #include "VeyonConfiguration.h"
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QImageReader>
 #include <QMessageBox>
@@ -23,6 +24,7 @@ struct PublicComputer {
     QString stream;
     QSize size;
     int quality = -1;
+    int intervalMs = -1;
     qint64 subscribed = 0;
     qint64 cachedFrameKey = 0;
     QSize cachedScaledSize;
@@ -37,6 +39,23 @@ QString requestedDemoId;
 bool relayDemo = false;
 ComputerControlInterface::Pointer demoSource;
 ComputerControlInterface::UpdateMode demoSourceMode;
+QByteArray lastRemoteClipboardHash;
+qint64 lastRemoteClipboardAt = 0;
+QByteArray clipboardFingerprint(const QString& text, const QImage& image) {
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    const auto utf8 = text.toUtf8();
+    hash.addData(utf8.constData(), utf8.size());
+    hash.addData("\0IMG:", 5);
+    if (!image.isNull()) {
+        const auto normalized = image.convertToFormat(QImage::Format_ARGB32);
+        const int dims[2]{normalized.width(), normalized.height()};
+        hash.addData(reinterpret_cast<const char*>(dims), sizeof(dims));
+        for (int y = 0; y < normalized.height(); ++y) {
+            hash.addData(reinterpret_cast<const char*>(normalized.constScanLine(y)), qsizetype(normalized.width()) * 4);
+        }
+    }
+    return hash.result();
+}
 const QSet<QUuid> demoIds{
     QUuid("6f4cd922-b63e-40bf-9451-536065c7cdf9"), QUuid("07b375e1-8ab6-4b48-bcb7-75fb3d56035b"),
     QUuid("68c55fb9-127e-4c9f-9c90-28b998bf1a47"), QUuid("b4e542e2-1deb-48ac-910a-bbf8ac9a0bde"),
@@ -141,10 +160,11 @@ void ClassBridgeTransport::startConnection(ComputerControlInterface* computer, Q
         const auto entry = member(id); computer->setUserInformation(entry.value("name").toString(), entry.value("nickname").toString());
         if (item.stream.isEmpty()) item.stream = QUuid::createUuid().toString(QUuid::Id128);
         const auto quality = int(VeyonCore::config().computerMonitoringImageQuality());
-        if (item.quality != quality || (frames.value(item.stream).isNull() && QDateTime::currentMSecsSinceEpoch() - item.subscribed > 2000)) {
-            item.quality = quality; item.subscribed = QDateTime::currentMSecsSinceEpoch();
+        const auto intervalMs = qBound(100, VeyonCore::config().computerMonitoringUpdateInterval(), 10000);
+        if (item.quality != quality || item.intervalMs != intervalMs || (frames.value(item.stream).isNull() && QDateTime::currentMSecsSinceEpoch() - item.subscribed > 2000)) {
+            item.quality = quality; item.intervalMs = intervalMs; item.subscribed = QDateTime::currentMSecsSinceEpoch();
             sendCommand({{"action", "media_subscribe"}, {"source", id}, {"stream_id", item.stream}, {"mode", "monitor"},
-                {"screen", 0}, {"quality", quality}, {"width_limit", qMax(160, size.width())}, {"interval_ms", VeyonCore::config().computerMonitoringUpdateInterval()}, {"readonly", true}});
+                {"screen", 0}, {"quality", quality}, {"width_limit", qMax(160, size.width())}, {"interval_ms", intervalMs}, {"readonly", true}});
         }
         return;
     }
@@ -274,3 +294,36 @@ void ClassBridgeTransport::publishDemoFrame(const QImage&) {}
 bool ClassBridgeTransport::acceptDemoState(const QJsonObject& state) { requestedDemoId = state.value("id").toString(); relayDemo = !requestedDemoId.isEmpty(); return true; }
 bool ClassBridgeTransport::isCurrentDemo(const QString& id) { return id == requestedDemoId; }
 void ClassBridgeTransport::demoEnded() { requestedDemoId.clear(); relayDemo = false; if (demoSource) { demoSource->setUpdateMode(demoSourceMode); demoSource.clear(); } }
+void ClassBridgeTransport::loadDisplaySettings(int& monitorQuality, int& remoteQuality, int& monitorIntervalMs) {
+    QSettings native(
+#ifdef Q_OS_WIN
+        QSettings::Registry64Format,
+#else
+        QSettings::NativeFormat,
+#endif
+        QSettings::SystemScope, "Veyon Solutions", "Veyon");
+    native.setFallbacksEnabled(false);
+    native.sync();
+    monitorQuality = qBound(0, native.value("Master/ComputerMonitoringImageQuality", 0).toInt(), 4);
+    remoteQuality = qBound(0, native.value("Master/RemoteAccessImageQuality", 0).toInt(), 4);
+    monitorIntervalMs = qBound(100, native.value("Master/ComputerMonitoringUpdateInterval", 1000).toInt(), 10000);
+
+    QSettings user(QSettings::UserScope, "KoalaTeaching", "KoalaTeachingSystem");
+    if (user.contains("Display/MonitorQuality")) {
+        monitorQuality = qBound(0, user.value("Display/MonitorQuality", monitorQuality).toInt(), 4);
+    }
+    if (user.contains("Display/RemoteQuality")) {
+        remoteQuality = qBound(0, user.value("Display/RemoteQuality", remoteQuality).toInt(), 4);
+    }
+}
+void ClassBridgeTransport::noteRemoteClipboard(const QString& text, const QImage& image) {
+    lastRemoteClipboardHash = clipboardFingerprint(text, image);
+    lastRemoteClipboardAt = QDateTime::currentMSecsSinceEpoch();
+}
+bool ClassBridgeTransport::shouldSuppressClipboardEcho(const QString& text, const QImage& image) {
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (lastRemoteClipboardHash.isEmpty() || now - lastRemoteClipboardAt > 2000) {
+        return false;
+    }
+    return clipboardFingerprint(text, image) == lastRemoteClipboardHash;
+}

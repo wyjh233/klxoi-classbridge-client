@@ -156,11 +156,16 @@ ClassroomSession::ClassroomSession(RustClient& client, QObject* parent) : QObjec
         QSet<QString> viewers;
         for (const auto& stream : std::as_const(m_sources)) if (stream->options.value("mode") == "remote" && !stream->options.value("readonly").toBool()) viewers.insert(stream->options.value("viewer").toString());
         viewers.remove(QString());
-        const auto clipboard = QApplication::clipboard(); QByteArray image;
-        if (clipboard->mimeData()->hasImage()) { QBuffer output(&image); output.open(QIODevice::WriteOnly); clipboard->image().save(&output, "PNG"); }
-        if (image.size() > 16 * 1024 * 1024 || clipboard->text().size() > 1024 * 1024) return;
+        const auto clipboard = QApplication::clipboard();
+        const auto* mime = clipboard->mimeData();
+        const QImage img = (mime && mime->hasImage()) ? clipboard->image() : QImage{};
+        const QString text = clipboard->text();
+        if (ClassBridgeTransport::shouldSuppressClipboardEcho(text, img)) return;
+        QByteArray image;
+        if (!img.isNull()) { QBuffer output(&image); output.open(QIODevice::WriteOnly); img.save(&output, "PNG"); }
+        if (image.size() > 16 * 1024 * 1024 || text.size() > 1024 * 1024) return;
         for (const auto& viewer : viewers) {
-            const QJsonObject command{{"action", "clipboard"}, {"target", viewer}, {"text", clipboard->text()}};
+            const QJsonObject command{{"action", "clipboard"}, {"target", viewer}, {"text", text}};
             if (image.isEmpty()) m_client.command(command); else m_client.sendBinary(command, image);
         }
     });
@@ -247,8 +252,21 @@ void ClassroomSession::event(const QJsonObject& metadata, const QByteArray& data
         stream->options = metadata; stream->previous = {}; stream->sequence = 0; stream->full = true; stream->busy = false; stream->next = 0;
         m_sources[streamId] = stream;
     } else if (type == "capture_stop") {
-        if (auto stream = m_sources.take(streamId)) stream->encoder.waitForFinished();
-        m_input.releaseAll();
+        bool wasWritableRemote = false;
+        if (auto stream = m_sources.take(streamId)) {
+            wasWritableRemote = stream->options.value("mode") == "remote" && !stream->options.value("readonly").toBool();
+            stream->encoder.waitForFinished();
+        }
+        bool hasWritableRemote = false;
+        for (const auto& stream : std::as_const(m_sources)) {
+            if (stream->options.value("mode") == "remote" && !stream->options.value("readonly").toBool()) {
+                hasWritableRemote = true;
+                break;
+            }
+        }
+        if (wasWritableRemote && !hasWritableRemote) {
+            m_input.releaseAll();
+        }
     } else if (type == "request_snapshot") {
         if (auto stream = m_sources.value(streamId)) stream->full = true;
     } else if (type == "media_reset") {
@@ -309,6 +327,7 @@ void ClassroomSession::event(const QJsonObject& metadata, const QByteArray& data
                 const auto size = reader.size(); if (!size.isValid() || qint64(size.width()) * size.height() > 16 * 1024 * 1024) return;
                 image = reader.read(); if (image.isNull()) return;
             }
+            ClassBridgeTransport::noteRemoteClipboard(text, image);
             m_settingClipboard = true;
             auto* mime = new QMimeData; mime->setText(text); if (!image.isNull()) mime->setImageData(image); QApplication::clipboard()->setMimeData(mime);
             m_settingClipboard = false;
@@ -406,16 +425,9 @@ void ClassroomSession::demo(const QJsonObject& state) {
     if (!fullscreen) { m_window->resize(1024, 640); m_window->show(); }
 }
 void ClassroomSession::settings() {
-    QSettings native(
-#ifdef Q_OS_WIN
-        QSettings::Registry64Format,
-#else
-        QSettings::NativeFormat,
-#endif
-        QSettings::SystemScope, "Veyon Solutions", "Veyon");
-    native.setFallbacksEnabled(false); native.sync();
-    const auto monitor = qBound(0, native.value("Master/ComputerMonitoringImageQuality", 0).toInt(), 4);
-    const auto remote = qBound(0, native.value("Master/RemoteAccessImageQuality", 0).toInt(), 4);
+    int monitor = 0, remote = 0, monitorInterval = 1000;
+    ClassBridgeTransport::loadDisplaySettings(monitor, remote, monitorInterval);
     VeyonCore::config().setComputerMonitoringImageQuality(VncConnectionConfiguration::Quality(monitor));
     VeyonCore::config().setRemoteAccessImageQuality(VncConnectionConfiguration::Quality(remote));
+    VeyonCore::config().setComputerMonitoringUpdateInterval(monitorInterval);
 }
